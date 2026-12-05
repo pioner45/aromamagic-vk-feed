@@ -22,6 +22,7 @@ import html as html_mod
 import json
 import re
 import sys
+import time
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
@@ -58,10 +59,19 @@ EXCLUDE_PATTERNS = [
 
 MSK = timezone(timedelta(hours=3))
 
-def fetch(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": "aromamagic-rss-bot/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "replace")
+def fetch(url, timeout=60, retries=4):
+    """Загрузка URL с повторами: облачные сети иногда не проходят с первого раза."""
+    err = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "aromamagic-rss-bot/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", "replace")
+        except Exception as e:
+            err = e
+            print("  попытка %d/%d не удалась (%s), жду..." % (attempt, retries, e), flush=True)
+            time.sleep(5 * attempt)
+    raise RuntimeError("Не удалось скачать %s: %s" % (url, err))
 
 def meta_value(page_html, name):
     m = re.search(
