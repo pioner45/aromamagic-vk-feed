@@ -19,10 +19,10 @@ State.json коммитится вместе с rss.xml, поэтому межд
 
 import argparse
 import html as html_mod
+import os
 import json
 import re
 import sys
-import time
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
@@ -59,19 +59,17 @@ EXCLUDE_PATTERNS = [
 
 MSK = timezone(timedelta(hours=3))
 
-def fetch(url, timeout=60, retries=4):
-    """Загрузка URL с повторами: облачные сети иногда не проходят с первого раза."""
-    err = None
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "aromamagic-rss-bot/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "replace")
-        except Exception as e:
-            err = e
-            print("  попытка %d/%d не удалась (%s), жду..." % (attempt, retries, e), flush=True)
-            time.sleep(5 * attempt)
-    raise RuntimeError("Не удалось скачать %s: %s" % (url, err))
+# --- Постепенный релиз существующего контента (backlog) ---
+# VK публикует только элементы ленты, которых не видел раньше.
+# Существующие страницы переносятся в ленту постепенно: RELEASE_PER_DAY в день.
+# Первый релиз (1 запись) происходит при первом запуске после обновления скрипта.
+# Отключить: переменная окружения RELEASE_PER_DAY=0.
+RELEASE_PER_DAY = int(os.environ.get("RELEASE_PER_DAY", "2"))
+
+def fetch(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": "aromamagic-rss-bot/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
 
 def meta_value(page_html, name):
     m = re.search(
@@ -160,6 +158,32 @@ def main():
 
     items.sort(key=lambda i: i["pub"], reverse=True)
 
+    # --- Постепенный релиз старого контента ---
+    # Сначала статьи (по свежести), потом товары (по свежести).
+    is_product = lambda u: bool(re.search(r"/products/.+/$", u))
+    ordered = (sorted([i for i in items if not is_product(i["url"])],
+                      key=lambda i: i["pub"], reverse=True) +
+               sorted([i for i in items if is_product(i["url"])],
+                      key=lambda i: i["pub"], reverse=True))
+
+    released = state.get("#released", {})
+    if "#release_start" not in state:
+        state["#release_start"] = now.isoformat()
+        print(f"Режим постепенного релиза включён. Старт: {now.isoformat()}")
+    start = datetime.fromisoformat(state["#release_start"])
+    target = min(len(ordered),
+                 int((now - start).total_seconds() // (86400 / max(RELEASE_PER_DAY, 0.001))) + 1)
+    for it in ordered:
+        if it["url"] in released:
+            it["pub"] = datetime.fromisoformat(released[it["url"]])
+            it["rss_url"] = it["url"] + "?via=rss"
+        elif len(released) < target:
+            released[it["url"]] = now.isoformat()
+            state["#released"] = released
+            it["pub"] = now
+            it["rss_url"] = it["url"] + "?via=rss"
+            print(f"Релиз: {it['title']}")
+
     # Разносим даты по минутам, чтобы записи не выходили одной секундой.
     for idx, item in enumerate(items):
         if idx:
@@ -181,8 +205,9 @@ def main():
         desc_text += f"\n\nПодробнее: {it['url']}"
         lines.append("    <item>")
         lines.append(f"      <title>{xml_escape(it['title'])}</title>")
-        lines.append(f"      <link>{it['url']}</link>")
-        lines.append(f'      <guid isPermaLink="true">{it["url"]}</guid>')
+        rss_link = it.get("rss_url") or it["url"]
+        lines.append(f"      <link>{rss_link}</link>")
+        lines.append(f'      <guid isPermaLink="true">{rss_link}</guid>')
         lines.append(f"      <description>{xml_escape(desc_text)}</description>")
         if it["image"]:
             lines.append(f'      <enclosure url="{it["image"]}" type="image/webp" />')
