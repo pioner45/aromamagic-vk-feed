@@ -1,224 +1,288 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""RSS aromaMAGIC: очередь, стабильные идентификаторы, безопасная миграция.
+Python 3.12, стандартная библиотека. Запуск из корня репозитория.
+RELEASE_PER_DAY=2; 0 = пауза. INCLUDE_PRODUCTS=0; 1 = разрешить товары.
+--dry-run: только проверка, без записи файлов; --limit N: показать N записей
+в тестовом режиме (не влияет на состояние или рабочую ленту).
 """
-Генератор RSS-ленты для группы ВКонтакте из сайта aromamagic.online.
-
-Как это работает:
-1. Скрипт читает sitemap.xml сайта.
-2. Отбирает страницы по шаблонам INCLUDE (статьи, товары, спецпроекты).
-3. С каждой страницы берёт og:title, og:description, og:image и дату.
-4. Готовит свежий rss.xml.
-
-Даты управляются файлом state.json:
-- страницы, уже попадавшие в ленту, сохраняют свою дату;
-- новые страницы получают текущее время.
-State.json коммитится вместе с rss.xml, поэтому между запусками ничего не дублируется.
-
-Запуск:  python3 generate_feed.py [--limit N]
-"""
-
 import argparse
-import html as html_mod
-import os
+import copy
 import json
+import mimetypes
+import os
 import re
 import sys
+import tempfile
 import urllib.request
-import urllib.error
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from email.utils import format_datetime
+from email.utils import format_datetime, parsedate_to_datetime
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit, urljoin, parse_qsl, urlencode
 
-SITE = "https://aromamagic.online"
-SITEMAP_URL = SITE + "/sitemap.xml"
-STATE_FILE = "state.json"
-OUTPUT_FILE = "rss.xml"
-
-FEED_TITLE = "AromaMAGIC — свечи и аромамелтсы ручной работы"
-FEED_LINK = SITE + "/"
-FEED_DESCRIPTION = "Новинки каталога и статьи журнала AromaMAGIC"
-
-# Какие страницы попадают в ленту.
-INCLUDE_PATTERNS = [
-    r"/products/.+/$",            # карточки товаров
-    r"/blog/.+/$",                # статьи блога
-    r"/journal/.+/$",             # статьи журнала
-    r"/nachalstvo-ne-vybirayut/", # спецпроект ко Дню домашних животных
-    r"/svecha-konstruktor/",      # свеча-конструктор
-    r"/candle-care\.html$",       # уход за свечами
-]
-# Служебные и навигационные страницы, которые в ленту не нужны.
-EXCLUDE_PATTERNS = [
-    r"^" + re.escape(SITE) + r"/?$",
-    r"/catalog/$",
-    r"/about\.html$",
-    r"/custom-gifts\.html$",
-    r"/aromamelts\.html$",
-    r"/podbor-podarka$",
-]
-
+SITE = 'https://aromamagic.online'
+SITEMAP_URL = SITE + '/sitemap.xml'
+STATE_FILE = Path('state.json')
+OUTPUT_FILE = Path('rss.xml')
 MSK = timezone(timedelta(hours=3))
+MEDIA = 'http://search.yahoo.com/mrss/'
+ET.register_namespace('media', MEDIA)
+INCLUDE_PATTERNS = [r'/products/.+/?$', r'/blog/.+/?$', r'/journal/.+/?$',
+                    r'/nachalstvo-ne-vybirayut/?$', r'/svecha-konstruktor/?$',
+                    r'/candle-care\.html$']
+EXCLUDE_PATTERNS = [r'^/$', r'/catalog/?$', r'/about\.html$',
+                    r'/custom-gifts\.html$', r'/aromamelts\.html$', r'/podbor-podarka/?$']
+MONTHS = dict(zip('января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split(), range(1,13)))
 
-# --- Постепенный релиз существующего контента (backlog) ---
-# VK публикует только элементы ленты, которых не видел раньше.
-# Существующие страницы переносятся в ленту постепенно: RELEASE_PER_DAY в день.
-# Первый релиз (1 запись) происходит при первом запуске после обновления скрипта.
-# Отключить: переменная окружения RELEASE_PER_DAY=0.
-RELEASE_PER_DAY = int(os.environ.get("RELEASE_PER_DAY", "2"))
 
 def fetch(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": "aromamagic-rss-bot/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "replace")
+    req = urllib.request.Request(url, headers={'User-Agent':'aromamagic-rss-bot/2.0'})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return response.read().decode('utf-8', 'replace')
 
-def meta_value(page_html, name):
-    m = re.search(
-        r'<meta[^>]+(?:property|name)=["\']' + re.escape(name) + r'["\'][^>]*content=["\']([^"\']*)["\']',
-        page_html) or re.search(
-        r'<meta[^>]+content=["\']([^"\']*)["\'][^>]*(?:property|name)=["\']' + re.escape(name) + r'["\']',
-        page_html)
-    return html_mod.unescape(m.group(1)).strip() if m else ""
 
-def title_of(page_html):
-    """og:title, а если его нет — обычный тег <title> страницы."""
-    t = meta_value(page_html, "og:title")
-    if t:
-        return t
-    m = re.search(r"<title>(.*?)</title>", page_html, re.S)
-    return re.sub(r"\s+", " ", html_mod.unescape(m.group(1))).strip() if m else ""
-
-MONTHS = {"января": 1, "февраля": 2, "марта": 3, "апреля": 4, "мая": 5, "июня": 6,
-          "июля": 7, "августа": 8, "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12}
-
-def page_date(page_html):
-    m = re.search(r"(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\s+(\d{4})", page_html)
-    if not m:
+def canonical(url):
+    p = urlsplit(url)
+    if p.scheme not in ('http','https') or p.netloc.lower() != 'aromamagic.online':
         return None
-    try:
-        return datetime(int(m.group(3)), MONTHS[m.group(2)], int(m.group(1)), 12, 0, tzinfo=MSK)
-    except (KeyError, ValueError):
-        return None
+    path = p.path or '/'
+    if not path.endswith('/') and not path.rsplit('/',1)[-1].count('.'):
+        path += '/'
+    return SITE + path
 
-def load_state():
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+
+def tracked(url):
+    p = urlsplit(url)
+    query = dict(parse_qsl(p.query, keep_blank_values=True))
+    query.update(utm_source='vk', utm_medium='social', utm_campaign='organic_rss')
+    return urlunsplit(p._replace(query=urlencode(query)))
+
+
+def product(url):
+    return urlsplit(url).path.startswith('/products/')
+
+
+class Metadata(HTMLParser):
+    def __init__(self, source):
+        super().__init__(convert_charrefs=True)
+        self.meta = {}
+        self.headings = {'title': [], 'h1': []}
+        self.active = None
+        self.feed(source)
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == 'meta':
+            key = (a.get('property') or a.get('name') or '').lower()
+            if key and a.get('content'):
+                self.meta.setdefault(key, a['content'].strip())
+        if tag in self.headings and not self.headings[tag]:
+            self.active = tag
+    def handle_endtag(self, tag):
+        if tag == self.active:
+            self.active = None
+    def handle_data(self, data):
+        if self.active:
+            self.headings[self.active].append(data)
+    def heading(self, tag):
+        return ' '.join(' '.join(self.headings[tag]).split())
+
+
+def page_date(source):
+    m = re.search(r'(\d{1,2})\s+(' + '|'.join(MONTHS) + r')\s+(\d{4})', source)
+    if m:
+        try:
+            return datetime(int(m[3]), MONTHS[m[2]], int(m[1]), 12, tzinfo=MSK)
+        except ValueError:
+            pass
+    return None
+
+
+def read_state():
+    if not STATE_FILE.exists():
         return {}
+    state = json.loads(STATE_FILE.read_text(encoding='utf-8'))
+    if not isinstance(state, dict) or not isinstance(state.get('#released', {}), dict):
+        raise ValueError('Некорректный state.json: остановка без сброса истории')
+    return state
 
-def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2, sort_keys=True)
 
-def xml_escape(s):
-    return html_mod.escape(s or "", quote=False)
+def read_old_feed():
+    if not OUTPUT_FILE.exists():
+        return {}
+    root = ET.parse(OUTPUT_FILE).getroot()
+    result = {}
+    for item in root.findall('./channel/item'):
+        url = canonical(item.findtext('link') or '')
+        if url:
+            result[url] = item
+    return result
+
+
+def crawl_sitemap(url, seen=None):
+    seen = set() if seen is None else seen
+    if url in seen:
+        return []
+    seen.add(url)
+    root = ET.fromstring(fetch(url))
+    tag = root.tag.split('}')[-1]
+    locations = [(x.text or '').strip() for x in root.findall('.//{*}loc')]
+    if tag == 'sitemapindex':
+        return [u for loc in locations if canonical(loc) for u in crawl_sitemap(loc, seen)]
+    if tag != 'urlset':
+        raise ValueError('Неизвестный формат sitemap')
+    return locations
+
+
+def get_page(url):
+    try:
+        source = fetch(url)
+        meta = Metadata(source)
+        m = meta.meta
+        disabled = m.get('vk:publish','').lower() in ('0','false','no')
+        title = m.get('vk:title') or meta.heading('h1') or m.get('og:title') or meta.heading('title')
+        desc = m.get('vk:description') or m.get('og:description') or m.get('description','')
+        image = m.get('vk:image') or m.get('og:image') or m.get('og:image:url') or m.get('twitter:image','')
+        if image:
+            image = urljoin(url, image)
+            if urlsplit(image).scheme not in ('http','https'):
+                image = ''
+        if not title:
+            raise ValueError('пустой заголовок')
+        try:
+            priority = int(m.get('vk:priority','0'))
+        except ValueError:
+            priority = 0
+        return dict(url=url,title=title,desc=desc,image=image,date=page_date(source),disabled=disabled,priority=priority)
+    except Exception as exc:
+        print(f'Не удалось обработать {url}: {exc}', file=sys.stderr)
+        return None
+
+
+def make_item(page, identity, old=None):
+    node = ET.Element('item')
+    ET.SubElement(node,'title').text = page['title']
+    ET.SubElement(node,'link').text = identity['link']
+    ET.SubElement(node,'guid',isPermaLink=identity['permalink']).text = identity['guid']
+    ET.SubElement(node,'description').text = page['desc']
+    image = page['image']
+    if not image and old is not None:
+        enclosure = old.find('enclosure')
+        media = old.find(f'{{{MEDIA}}}content')
+        image = (enclosure.get('url','') if enclosure is not None else '') or (media.get('url','') if media is not None else '')
+    if image:
+        mime = mimetypes.guess_type(urlsplit(image).path)[0] or 'image/jpeg'
+        ET.SubElement(node,f'{{{MEDIA}}}content',url=image,medium='image',type=mime)
+        # RSS enclosure требует фактический размер; если HEAD недоступен,
+        # оставляем media:content и OG на целевой странице, не выдумываем длину.
+        try:
+            req = urllib.request.Request(image,method='HEAD',headers={'User-Agent':'aromamagic-rss-bot/2.0'})
+            with urllib.request.urlopen(req,timeout=8) as resp:
+                size = int(resp.headers.get('Content-Length','0'))
+                content_type = resp.headers.get('Content-Type','').split(';')[0]
+                if content_type.startswith('image/') and size > 0:
+                    ET.SubElement(node,'enclosure',url=image,type=content_type,length=str(size))
+        except Exception:
+            pass
+    else:
+        print(f'Нет изображения: {page["url"]} — добавьте og:image или vk:image',file=sys.stderr)
+    ET.SubElement(node,'pubDate').text = identity['date']
+    return node
+
+
+def atomic_write(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as tmp:
+        tmp.write(data)
+        name = tmp.name
+    os.replace(name,path)
+
+
+def build(now, state, old, pages, rate, include_products):
+    released = state.setdefault('#released', {})
+    identities = state.setdefault('#rss_identity', {})
+    # Запоминаем GUID ВСЕХ ранее доступных элементов. VK мог уже их увидеть.
+    legacy = state.setdefault('#legacy_guid', {})
+    for url, node in old.items():
+        guid = node.find('guid')
+        if guid is not None and guid.text:
+            legacy.setdefault(url, {'guid':guid.text,'permalink':guid.get('isPermaLink','true')})
+    for url, stamp in released.items():
+        if url in identities:
+            continue
+        node = old.get(url)
+        prior = legacy.get(url,{'guid':url+'?via=rss','permalink':'true'})
+        identities[url] = dict(prior, link=(node.findtext('link') if node is not None else url+'?via=rss'),
+                               date=(node.findtext('pubDate') if node is not None else format_datetime(datetime.fromisoformat(stamp))))
+    for url, page in pages.items():
+        state.setdefault(url, (page['date'] or now).isoformat())
+    # Не накапливаем квоту за пропущенные дни. Не больше одной записи за запуск.
+    last = max((datetime.fromisoformat(s) for s in released.values()), default=None)
+    candidates = [p for u,p in pages.items() if u not in released and not p['disabled'] and (include_products or not product(u))]
+    candidates.sort(key=lambda p:(not product(p['url']),p['priority'],datetime.fromisoformat(state[p['url']])),reverse=True)
+    if rate > 0 and candidates and (last is None or now-last >= timedelta(days=1/rate)):
+        page = candidates[0]
+        url = page['url']
+        released[url] = now.isoformat()
+        identities[url] = dict(legacy.get(url,{'guid':url,'permalink':'true'}),link=tracked(url),date=format_datetime(now))
+        print(f'Релиз: {page["title"]}')
+    nodes = []
+    for url in released:
+        page = pages.get(url)
+        if page and page['disabled']:
+            continue
+        if page:
+            nodes.append(make_item(page,identities[url],old.get(url)))
+        elif url in old:
+            # Сбой получения страницы не должен удалять уже опубликованный материал.
+            nodes.append(copy.deepcopy(old[url]))
+        else:
+            raise RuntimeError(f'Нет данных для ранее выпущенной записи {url}; остановка без записи')
+    nodes.sort(key=lambda node:parsedate_to_datetime(node.findtext('pubDate')),reverse=True)
+    return nodes
+
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--limit", type=int, default=0, help="оставить только N самых свежих элементов (для теста)")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dry-run',action='store_true')
+    parser.add_argument('--limit',type=int,default=None)
     args = parser.parse_args()
-
+    if args.limit is not None and (not args.dry_run or args.limit < 0):
+        parser.error('--limit допустим только с --dry-run и неотрицательным числом')
+    rate = int(os.getenv('RELEASE_PER_DAY','2'))
+    if rate < 0:
+        parser.error('RELEASE_PER_DAY не может быть отрицательным')
+    include_products = os.getenv('INCLUDE_PRODUCTS','0') == '1'
     now = datetime.now(MSK)
-    state = load_state()
-
-    sitemap = fetch(SITEMAP_URL)
-    urls = re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", sitemap)
-    urls = [u for u in urls if u.startswith(SITE)]
-    included = []
-    for u in urls:
-        if any(re.search(p, u) for p in EXCLUDE_PATTERNS):
-            continue
-        if any(re.search(p, u) for p in INCLUDE_PATTERNS):
-            included.append(u)
-
-    if not included:
-        print("Нет ни одной подходящей страницы — проверьте INCLUDE_PATTERNS.", file=sys.stderr)
-        sys.exit(1)
-
-    def process(u):
-        try:
-            page = fetch(u)
-        except (urllib.error.URLError, TimeoutError) as e:
-            print(f"Пропуск {u}: {e}", file=sys.stderr)
-            return None
-        title = title_of(page) or "Без названия"
-        desc = meta_value(page, "og:description") or meta_value(page, "description")
-        image = meta_value(page, "og:image")
-        known = state.get(u)
-        pub = None
-        if known:
-            pub = datetime.fromisoformat(known)
-        else:
-            pub = page_date(page) or now
-            state[u] = pub.isoformat()
-        return {"url": u, "title": title, "desc": desc, "image": image, "pub": pub}
-
+    state, old = read_state(), read_old_feed()
+    if old and '#released' not in state:
+        raise RuntimeError('Есть старая RSS, но нет истории #released. Необходимо восстановить state.json.')
+    urls = list(dict.fromkeys(u for raw in crawl_sitemap(SITEMAP_URL) if (u:=canonical(raw))
+                             and any(re.search(p,urlsplit(u).path) for p in INCLUDE_PATTERNS)
+                             and not any(re.search(p,urlsplit(u).path) for p in EXCLUDE_PATTERNS)))
+    if not urls:
+        raise RuntimeError('Нет подходящих страниц в sitemap; прежняя лента сохранена')
     with ThreadPoolExecutor(max_workers=4) as pool:
-        items = [i for i in pool.map(process, included) if i]
+        pages = {p['url']:p for p in pool.map(get_page,urls) if p is not None}
+    if not pages:
+        raise RuntimeError('Ни одна страница не получена; прежняя лента сохранена')
+    nodes = build(now,state,old,pages,rate,include_products)
+    root = ET.Element('rss',version='2.0')
+    ch = ET.SubElement(root,'channel')
+    for tag,value in [('title','AromaMAGIC — свечи и аромамелтсы ручной работы'),('link',SITE+'/'),
+                      ('description','Статьи журнала и новости AromaMAGIC'),('language','ru'),('lastBuildDate',format_datetime(now))]:
+        ET.SubElement(ch,tag).text=value
+    ch.extend(nodes if args.limit is None else nodes[:args.limit])
+    ET.indent(root,space='  ')
+    data = ET.tostring(root,encoding='utf-8',xml_declaration=True)+b'\n'
+    ET.fromstring(data)
+    if args.dry_run:
+        print(data.decode())
+    else:
+        atomic_write(OUTPUT_FILE,data)
+        atomic_write(STATE_FILE,(json.dumps(state,ensure_ascii=False,indent=2,sort_keys=True)+'\n').encode())
+    print(f'Готово: {len(nodes)} выпущенных элементов; найдено {len(pages)} страниц.')
 
-    items.sort(key=lambda i: i["pub"], reverse=True)
-
-    # --- Постепенный релиз старого контента ---
-    # Сначала статьи (по свежести), потом товары (по свежести).
-    is_product = lambda u: bool(re.search(r"/products/.+/$", u))
-    ordered = (sorted([i for i in items if not is_product(i["url"])],
-                      key=lambda i: i["pub"], reverse=True) +
-               sorted([i for i in items if is_product(i["url"])],
-                      key=lambda i: i["pub"], reverse=True))
-
-    released = state.get("#released", {})
-    if "#release_start" not in state:
-        state["#release_start"] = now.isoformat()
-        print(f"Режим постепенного релиза включён. Старт: {now.isoformat()}")
-    start = datetime.fromisoformat(state["#release_start"])
-    target = min(len(ordered),
-                 int((now - start).total_seconds() // (86400 / max(RELEASE_PER_DAY, 0.001))) + 1)
-    for it in ordered:
-        if it["url"] in released:
-            it["pub"] = datetime.fromisoformat(released[it["url"]])
-            it["rss_url"] = it["url"] + "?via=rss"
-        elif len(released) < target:
-            released[it["url"]] = now.isoformat()
-            state["#released"] = released
-            it["pub"] = now
-            it["rss_url"] = it["url"] + "?via=rss"
-            print(f"Релиз: {it['title']}")
-
-    # Разносим даты по минутам, чтобы записи не выходили одной секундой.
-    for idx, item in enumerate(items):
-        if idx:
-            item["pub"] = item["pub"] - timedelta(minutes=idx)
-
-    if args.limit:
-        items = items[:args.limit]
-
-    lines = ['<?xml version="1.0" encoding="UTF-8"?>',
-             '<rss version="2.0">',
-             "  <channel>",
-             f"    <title>{xml_escape(FEED_TITLE)}</title>",
-             f"    <link>{FEED_LINK}</link>",
-             f"    <description>{xml_escape(FEED_DESCRIPTION)}</description>",
-             "    <language>ru</language>",
-             f"    <lastBuildDate>{format_datetime(now)}</lastBuildDate>"]
-    for it in items:
-        desc_text = it["desc"] or ""
-        desc_text += f"\n\nПодробнее: {it['url']}"
-        lines.append("    <item>")
-        lines.append(f"      <title>{xml_escape(it['title'])}</title>")
-        rss_link = it.get("rss_url") or it["url"]
-        lines.append(f"      <link>{rss_link}</link>")
-        lines.append(f'      <guid isPermaLink="true">{rss_link}</guid>')
-        lines.append(f"      <description>{xml_escape(desc_text)}</description>")
-        if it["image"]:
-            lines.append(f'      <enclosure url="{it["image"]}" type="image/webp" />')
-        lines.append(f"      <pubDate>{format_datetime(it['pub'])}</pubDate>")
-        lines.append("    </item>")
-    lines += ["  </channel>", "</rss>", ""]
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-
-    save_state(state)
-    print(f"Готово: {len(items)} элементов в ленте.")
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
