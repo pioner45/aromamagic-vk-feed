@@ -2,30 +2,64 @@ name: Обновить RSS-ленту
 
 on:
   schedule:
-    - cron: "0 */6 * * *"   # каждые 6 часов
-  workflow_dispatch:         # и вручную по кнопке
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: aromamagic-rss-pages
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   feed:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pages: read
+    env:
+      RELEASE_PER_DAY: '2'
+      INCLUDE_PRODUCTS: '0'
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Собрать ленту
+          python-version: '3.12'
+      - name: Собрать RSS
         run: python generate_feed.py
-      - name: Закоммитить обновлённую ленту
+      - name: Сохранить историю и ленту
         run: |
-          git config user.name "feed-bot"
-          git config user.email "actions@github.com"
+          git config user.name 'feed-bot'
+          git config user.email 'actions@github.com'
           git add rss.xml state.json
-          if git diff --cached --quiet; then
-            echo "Изменений нет"
-          else
-            git commit -m "Обновление RSS-ленты"
-            git push
+          if ! git diff --cached --quiet; then
+            git commit -m 'Обновление RSS-ленты'
+            git push origin HEAD:main
           fi
+      - uses: actions/configure-pages@v5
+      - name: Подготовить публичный артефакт
+        run: |
+          mkdir -p _site
+          cp rss.xml _site/rss.xml
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+  deploy:
+    needs: feed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Опубликовать RSS
+        id: deployment
+        uses: actions/deploy-pages@v4
