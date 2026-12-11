@@ -152,7 +152,8 @@
   "#release_start": "2026-12-09T16:51:20.903081+03:00",
   "#released": {
     "https://aromamagic.online/blog/pochemu-u-zimy-est-zapah/": "2026-12-09T16:51:20.903081+03:00",
-    "https://aromamagic.online/candle-care.html": "2026-12-10T14:42:57.294530+03:00"
+    "https://aromamagic.online/candle-care.html": "2026-12-10T14:42:57.294530+03:00",
+    "https://aromamagic.online/journal/novogodnie-podarki/": "2026-12-11T07:51:54.906488+03:00"
   },
   "#rss_identity": {
     "https://aromamagic.online/blog/pochemu-u-zimy-est-zapah/": {
@@ -165,6 +166,12 @@
       "date": "Thu, 10 Dec 2026 14:41:57 +0300",
       "guid": "https://aromamagic.online/candle-care.html?via=rss",
       "link": "https://aromamagic.online/candle-care.html?via=rss",
+      "permalink": "true"
+    },
+    "https://aromamagic.online/journal/novogodnie-podarki/": {
+      "date": "Fri, 11 Dec 2026 07:51:54 +0300",
+      "guid": "https://aromamagic.online/journal/novogodnie-podarki/",
+      "link": "https://aromamagic.online/journal/novogodnie-podarki/?utm_source=vk&utm_medium=social&utm_campaign=organic_rss",
       "permalink": "true"
     }
   },
