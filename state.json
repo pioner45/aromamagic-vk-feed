@@ -154,7 +154,8 @@
     "https://aromamagic.online/blog/pochemu-u-zimy-est-zapah/": "2026-12-09T16:51:20.903081+03:00",
     "https://aromamagic.online/candle-care.html": "2026-12-10T14:42:57.294530+03:00",
     "https://aromamagic.online/journal/novogodnie-podarki/": "2026-12-11T07:51:54.906488+03:00",
-    "https://aromamagic.online/nachalstvo-ne-vybirayut/": "2026-12-12T01:31:03.909310+03:00"
+    "https://aromamagic.online/nachalstvo-ne-vybirayut/": "2026-12-12T01:31:03.909310+03:00",
+    "https://aromamagic.online/svecha-konstruktor/": "2026-12-12T15:36:40.257765+03:00"
   },
   "#rss_identity": {
     "https://aromamagic.online/blog/pochemu-u-zimy-est-zapah/": {
@@ -179,6 +180,12 @@
       "date": "Sat, 12 Dec 2026 01:31:03 +0300",
       "guid": "https://aromamagic.online/nachalstvo-ne-vybirayut/",
       "link": "https://aromamagic.online/nachalstvo-ne-vybirayut/?utm_source=vk&utm_medium=social&utm_campaign=organic_rss",
+      "permalink": "true"
+    },
+    "https://aromamagic.online/svecha-konstruktor/": {
+      "date": "Sat, 12 Dec 2026 15:36:40 +0300",
+      "guid": "https://aromamagic.online/svecha-konstruktor/",
+      "link": "https://aromamagic.online/svecha-konstruktor/?utm_source=vk&utm_medium=social&utm_campaign=organic_rss",
       "permalink": "true"
     }
   },
